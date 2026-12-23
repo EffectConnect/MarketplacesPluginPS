@@ -42,6 +42,7 @@ use Symfony\Contracts\Translation\TranslatorInterface;
 use Tools;
 use Validate;
 use TaxManagerFactory;
+use Throwable;
 
 /**
  * Class OrderImportTransformer
@@ -110,17 +111,36 @@ class OrderImportTransformer extends AbstractTransformer
             return false;
         }
 
-        $channelMapping      = $this->getChannelMapping($ecOrder);
-        $customer            = $this->processCustomer($ecOrder);
-        $invoiceAddress      = $this->processAddress($ecOrder->getBillingAddress(), $customer);
-        $deliveryAddress     = $this->processAddress($ecOrder->getShippingAddress(), $customer);
-        $currency            = $this->processCurrency($ecOrder);
-        $cart                = $this->processCart($ecOrder, $customer, $invoiceAddress, $deliveryAddress, $currency);
-        $cart                = $this->processProducts($ecOrder, $cart, $deliveryAddress);
-        $cart                = $this->processCarrier($cart);
-        $paymentModule       = $this->processPayment($ecOrder, $channelMapping);
-        $order               = $this->processOrder($ecOrder, $cart, $paymentModule);
-        $this->saveOrderIdentifiers($order, $ecOrder);
+        $record = $this->createOrderIdentifier($ecOrder);
+        try {
+            $channelMapping  = $this->getChannelMapping($ecOrder);
+            $customer        = $this->processCustomer($ecOrder);
+            $invoiceAddress  = $this->processAddress($ecOrder->getBillingAddress(), $customer);
+            $deliveryAddress = $this->processAddress($ecOrder->getShippingAddress(), $customer);
+            $currency        = $this->processCurrency($ecOrder);
+            $cart            = $this->processCart($ecOrder, $customer, $invoiceAddress, $deliveryAddress, $currency);
+            $cart            = $this->processProducts($ecOrder, $cart, $deliveryAddress);
+            $cart            = $this->processCarrier($cart);
+            $paymentModule   = $this->processPayment($ecOrder, $channelMapping);
+        } catch (Throwable $e) {
+            try {
+                if (!$record->delete()) {
+                    throw new PrestaShopException('Could not delete the order identifier.');
+                }
+            } catch (PrestaShopException $cleanupError) {
+                $this->_logger->error('Could not clear the order identifier after import setup failed.', [
+                    'effect_connect_number' => $record->ec_marketplaces_identification_number,
+                    'message'               => $cleanupError->getMessage(),
+                ]);
+            }
+            throw $e;
+        }
+
+        // Payment validation may already have created an order even if it reports an error.
+        $order = $this->processOrder($ecOrder, $cart, $paymentModule);
+        $record->id_order          = $order->id;
+        $record->order_imported_at = date('Y-m-d H:i:s');
+        $this->saveOrderIdentifier($record);
 
         $this->_lastImportedOrderId        = intval($order->id);
         $this->_lastImportedOrderReference = strval($order->reference);
@@ -662,26 +682,12 @@ class OrderImportTransformer extends AbstractTransformer
     }
 
     /**
-     * @param Order $order
-     * @param EffectConnectOrder $ecOrder
+     * @param TrackingExportQueue $record
+     * @return void
      * @throws OrderImportFailedException
      */
-    protected function saveOrderIdentifiers(Order $order, EffectConnectOrder $ecOrder)
+    private function saveOrderIdentifier(TrackingExportQueue $record): void
     {
-        // TODO: use repository for save/get functionality?
-
-        $orderLineIds = [];
-        foreach ($ecOrder->getLines() as $orderLine) {
-            $orderLineIds[] = $orderLine->getIdentifiers()->getEffectConnectId();
-        }
-
-        $record                                        = new TrackingExportQueue();
-        $record->id_order                              = $order->id;
-        $record->id_connection                         = $this->getConnection()->id;
-        $record->ec_marketplaces_identification_number = $ecOrder->getIdentifiers()->getEffectConnectNumber();
-        $record->ec_marketplaces_channel_number        = $ecOrder->getIdentifiers()->getChannelNumber();
-        $record->order_imported_at                     = date('Y-m-d H:i:s');
-        $record->setFormattedEcMarketplacesOrderLineIds($orderLineIds);
         try {
             $result = $record->save(true);
         } catch (PrestaShopException $e) {
@@ -691,6 +697,28 @@ class OrderImportTransformer extends AbstractTransformer
         if (!$result) {
             throw new OrderImportFailedException($this->getConnection()->id, 'Save order identifier');
         }
+    }
+
+    /**
+     * @param EffectConnectOrder $ecOrder
+     * @return TrackingExportQueue
+     * @throws OrderImportFailedException
+     */
+    protected function createOrderIdentifier(EffectConnectOrder $ecOrder): TrackingExportQueue
+    {
+        $orderLineIds = [];
+        foreach ($ecOrder->getLines() as $orderLine) {
+            $orderLineIds[] = $orderLine->getIdentifiers()->getEffectConnectId();
+        }
+
+        $record                                        = new TrackingExportQueue();
+        $record->id_connection                         = $this->getConnection()->id;
+        $record->ec_marketplaces_identification_number = $ecOrder->getIdentifiers()->getEffectConnectNumber();
+        $record->ec_marketplaces_channel_number        = $ecOrder->getIdentifiers()->getChannelNumber();
+        $record->setFormattedEcMarketplacesOrderLineIds($orderLineIds);
+        $this->saveOrderIdentifier($record);
+
+        return $record;
     }
 
     /**
