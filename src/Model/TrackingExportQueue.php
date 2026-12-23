@@ -231,7 +231,7 @@ class TrackingExportQueue extends AbstractModel
      */
     public static function getListNotShipped(int $daysToLookBack = 30)
     {
-        $where = '`is_shipped` = 0';
+        $where = '`id_order` > 0 AND `is_shipped` = 0';
         if ($daysToLookBack > 0) {
             $where .= ' AND `order_imported_at` >= DATE_SUB(NOW(), INTERVAL ' . intval($daysToLookBack) . ' DAY)';
         }
